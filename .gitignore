@@ -1,0 +1,33 @@
+# ---- data: 10.9 GB, never commit ----
+data/
+*.npy
+*.pth
+*.pkl
+*.h5
+*.hdf5
+
+# ---- sample corpora ----
+Facebook*/
+*_features_T*.txt
+
+# ---- IDE (contains deployment credentials in .idea/deployment.xml) ----
+.idea/
+*.iml
+.vscode/
+
+# ---- python build / cache ----
+__pycache__/
+*.py[cod]
+*.egg
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# ---- logs / os junk ----
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
