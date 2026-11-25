@@ -1,0 +1,41 @@
+# ---- data: ~1.5 GB, never commit ----
+data/
+*.npy
+*.pth
+*.pkl
+*.h5
+*.hdf5
+
+# ---- generated channels / sweep tables ----
+agent_cache/
+ch_*.npy
+sweep_*.json
+agent_memory.json
+
+# ---- large sample corpora ----
+Facebook*/
+*_features_T*.txt
+facebook_combined.txt*
+
+# ---- run logs ----
+*.log
+
+# ---- IDE (contains deployment credentials) ----
+.idea/
+*.iml
+.vscode/
+
+# ---- python build / cache ----
+__pycache__/
+*.py[cod]
+*.egg
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# ---- os junk ----
+.DS_Store
+Thumbs.db

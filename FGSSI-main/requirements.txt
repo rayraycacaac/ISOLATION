@@ -1,0 +1,14 @@
+# FGSSI 依赖（已在 conda 环境 TGASI 中验证：python 3.9 / torch 2.1.0+cu121）
+# 安装：pip install -r requirements.txt
+# GPU 版 torch 建议用官方源：pip install torch --index-url https://download.pytorch.org/whl/cu121
+
+torch>=1.13
+numpy>=1.21
+scipy>=1.7
+scikit-learn>=0.24
+networkx>=2.6
+
+# 仅在启用 staticFea_abs()（用到 nx.from_numpy_matrix）时需要 <3.0；
+# networkx 3.x 已移除该函数，可改用 nx.from_numpy_array
+# networkx<3.0
+# gzip/urllib 为 Python 标准库，重建数据不需要额外依赖
