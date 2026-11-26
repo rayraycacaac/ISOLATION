@@ -316,6 +316,15 @@ class GAT(nn.Module):
         else:
             
             
+            if x.dim() == 4:
+                # batched 输入 [B, T, N, E] -> [B, N, 2]
+                B, T, N, _ = x.shape
+                out_b = torch.zeros(B, N, T, self.nclass, device=x.device)
+                for att in self.attentions:
+                    out_b = out_b + F.elu(att(x, adj))
+                out_b = out_b/len(self.attentions)
+                out_b = F.dropout(out_b, self.dropout, training=self.training)
+                return F.softmax(out_b[:, :, 0, :], dim=-1)
             out_ = torch.zeros(args.network_verNum, args.pick_T_num, self.nclass).to(args.device)
             for att in self.attentions:
                 out_ = out_ + F.elu(att(x, adj))
@@ -352,10 +361,29 @@ class GraphAttentionLayer(nn.Module):
         if self.a is not None:
             self.a.data.uniform_(-stdv, stdv)
 
+    def _forward_batched(self, h):
+        # h: [B, T, N, E]; 与单样本路径完全相同的时序注意力模式, 仅按 batch 并行
+        Wh = torch.matmul(h.permute(0, 2, 1, 3), self.W)          # [B, N, T, out]
+        B, N, T, _ = Wh.shape
+        alpha_ = torch.zeros(B, N, T, T, device=Wh.device, dtype=Wh.dtype)
+        for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2),
+                       (2, 1), (2, 2), (2, 3), (3, 2), (3, 3), (3, 4),
+                       (4, 3), (4, 4)]:
+            alpha_[:, :, i, j] = (torch.cat((Wh[:, :, i, :], Wh[:, :, j, :]), dim=-1) @ self.a).squeeze(-1)
+        attention = F.softmax(alpha_, dim=-1)
+        attention = F.dropout(attention, self.dropout, training=self.training)
+        h_prime = torch.matmul(attention, Wh)                     # [B, N, T, out]
+        if self.concat:
+            return F.elu(h_prime)
+        else:
+            return h_prime
+
     def forward(self, h, adj, using_loop =False):  
+        if h.dim() == 4:
+            return self._forward_batched(h)
         h_p = torch.transpose(h, 0, 1)
         Wh = torch.matmul(h_p, self.W) 
-        alpha_ = torch.zeros(Wh.shape[0], Wh.shape[1], Wh.shape[1])
+        alpha_ = torch.zeros(Wh.shape[0], Wh.shape[1], Wh.shape[1], device=Wh.device, dtype=Wh.dtype)
         if using_loop is True:
             for node_idx in range(Wh.shape[0]):
                 Wh_single = Wh[node_idx]   
@@ -378,8 +406,6 @@ class GraphAttentionLayer(nn.Module):
                 alpha_[node_idx, 4, 3] = torch.cat((Wh_single[4], Wh_single[3])) @ self.a
                 alpha_[node_idx, 4, 4] = torch.cat((Wh_single[4], Wh_single[4])) @ self.a
         else:
-            qq = torch.cat((Wh[:, 0, :], Wh[:, 0, :]), dim=1)
-            qqq = qq @ self.a
             alpha_[:, 0, 0] = (torch.cat((Wh[:, 0, :], Wh[:, 0, :]), dim=1) @ self.a).squeeze(1)
             alpha_[:, 0, 1] = (torch.cat((Wh[:, 0, :], Wh[:, 1, :]), dim=1) @ self.a).squeeze(1)
 
