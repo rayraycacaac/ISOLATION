@@ -1,0 +1,114 @@
+﻿[
+    {
+        "net":  "Karate",
+        "method":  "subgraph",
+        "memory":  0,
+        "folds":  "0.7435/0.7824/0.756",
+        "mean":  0.7606
+    },
+    {
+        "net":  "Jazz",
+        "method":  "subgraph",
+        "memory":  0,
+        "folds":  "0.7385/0.7195/0.7494",
+        "mean":  0.7358
+    },
+    {
+        "net":  "Facebook",
+        "method":  "subgraph",
+        "memory":  0,
+        "folds":  "0.8002/0.7976/0.8013",
+        "mean":  0.7997
+    },
+    {
+        "net":  "Twitch_es",
+        "method":  "subgraph",
+        "memory":  0,
+        "folds":  "0.8265/0.8244/0.8236",
+        "mean":  0.8248
+    },
+    {
+        "net":  "Karate",
+        "method":  "subgraph",
+        "memory":  1,
+        "folds":  "0.7904/0.8273/0.754",
+        "mean":  0.7906
+    },
+    {
+        "net":  "Jazz",
+        "method":  "subgraph",
+        "memory":  1,
+        "folds":  "0.7467/0.7413/0.7486",
+        "mean":  0.7455
+    },
+    {
+        "net":  "Facebook",
+        "method":  "subgraph",
+        "memory":  1,
+        "folds":  "0.8001/0.8023/0.7993",
+        "mean":  0.8006
+    },
+    {
+        "net":  "Twitch_es",
+        "method":  "subgraph",
+        "memory":  1,
+        "folds":  "0.8257/0.8258/0.821",
+        "mean":  0.8242
+    },
+    {
+        "net":  "Karate",
+        "method":  "dense",
+        "memory":  0,
+        "folds":  "0.7854/0.7725/0.746",
+        "mean":  0.768
+    },
+    {
+        "net":  "Jazz",
+        "method":  "dense",
+        "memory":  0,
+        "folds":  "0.7091/0.6837/0.6819",
+        "mean":  0.6916
+    },
+    {
+        "net":  "Facebook",
+        "method":  "dense",
+        "memory":  0,
+        "folds":  "0.7376/0.7384/0.7283",
+        "mean":  0.7348
+    },
+    {
+        "net":  "Twitch_es",
+        "method":  "dense",
+        "memory":  0,
+        "folds":  "0.7992/0.7994/0.7923",
+        "mean":  0.797
+    },
+    {
+        "net":  "Karate",
+        "method":  "dense",
+        "memory":  1,
+        "folds":  "0.7685/0.7774/0.754",
+        "mean":  0.7666
+    },
+    {
+        "net":  "Jazz",
+        "method":  "dense",
+        "memory":  1,
+        "folds":  "0.6913/0.6828/0.6809",
+        "mean":  0.685
+    },
+    {
+        "net":  "Facebook",
+        "method":  "dense",
+        "memory":  1,
+        "folds":  "0.7184/0.7602/0.7423",
+        "mean":  0.7403
+    },
+    {
+        "net":  "Twitch_es",
+        "method":  "dense",
+        "memory":  1,
+        "folds":  "0.7811/0.7979/0.7935",
+        "mean":  0.7908
+    }
+]

@@ -17,6 +17,8 @@ from model import GCN
 from model import Prop_esNet
 from model import GAT
 from model import NodeShortTermMemory
+from model import LongTermMemory
+from model import TemporalTransformer
 
 from scipy.spatial import distance
 from torch.utils.data import DataLoader
@@ -34,6 +36,21 @@ _PROF = os.environ.get('FGSSI_PROFILE') == '1'
 # 短时记忆（episode 轨迹）开关：FGSSI_MEMORY=1 打开，FGSSI_MEM_DIM 控制记忆维度
 args.use_memory = os.environ.get('FGSSI_MEMORY', '0') == '1'
 args.mem_dim = int(os.environ.get('FGSSI_MEM_DIM', 8))
+# 长期记忆（跨 episode 节点角色表）：FGSSI_LTM=1 打开
+args.use_ltm = os.environ.get('FGSSI_LTM', '0') == '1'
+args.ltm_dim = int(os.environ.get('FGSSI_LTM_DIM', 8))
+args.data_root = os.environ.get('FGSSI_DATA_ROOT', './data')   # 数据集根目录（源分布实验用）
+# 多网络支持：数据集名 / 节点数 / 源数可由环境变量覆盖（配合 tools/make_dataset.py）
+args.dataset = os.environ.get('FGSSI_DATASET', args.dataset)
+args.network_verNum = int(os.environ.get('FGSSI_NUM_NODES', args.network_verNum))
+args.source_num = int(os.environ.get('FGSSI_SOURCE_NUM', args.source_num))
+args.Nodes_total_NUM = args.network_verNum * args.graph_num
+_NET = str(args.dataset).lower()
+# 主干开关：gru = 原 GRU+GAT；tf = TemporalTransformer
+args.backbone = os.environ.get('FGSSI_BACKBONE', 'gru').strip().lower()
+args.tf_dim = int(os.environ.get('FGSSI_TF_DIM', 32))
+args.tf_head = int(os.environ.get('FGSSI_TF_HEAD', 4))
+args.tf_layer = int(os.environ.get('FGSSI_TF_LAYER', 2))
 print(args.device, 'folds=%d epochs=%d' % (args.folds, args.epochs))
 
 # torch.cuda.set_device(2)
@@ -333,29 +350,32 @@ def train(train_loader):
         if MEMORY is not None:
             _parts.append(MEMORY(data[3]))          # 短时记忆：episode 轨迹 + 逐节点门控
         out_ = torch.concat(_parts, dim=3).float()
+
+        # 长期记忆统一注入到编码器特征（对 GRU / Transformer 两种主干一致）
+        if LTM is not None:
+            LTM.update(data[2], labels_mul_hot)      # 只有训练时才写
+            out_ = out_ + LTM(out_)
         if _PROF: _t = _mark(_p, 'prop', _t)
 
-
-        pred = gru_over_nodes(GRU_model, out_)
-        if _PROF: _t = _mark(_p, 'gru', _t)
-
-        pred_att = torch.zeros(data[3].shape[0], args.network_verNum, 2).to(args.device)
-        if args.GAT is True:
-            for B in range(data[3].shape[0]):
-
-                ADG = torch.tensor([[1, 1, 0, 0, 0],
-                                    [1, 1, 1, 0, 0],
-                                    [0, 1, 1, 1, 0],
-                                    [0, 0, 1, 1, 1],
-                                    [0, 0, 0, 1, 1]]).to(args.device)
-                pred_att[B, :, :] = GAT_model(pred[B, :, :, :], ADG)
-            pred = pred_att
-
+        if args.backbone == 'tf':
+            pred = torch.transpose(TEMPORAL(out_), 1, 2)          # (B,T,N,C) -> (B,2,N)
+            if _PROF: _t = _mark(_p, 'tf', _t)
         else:
-            pred = Attetion_M(pred, bidirectional=True)   # Batch, V, 2
-
-
-        pred = torch.transpose(pred, 1, 2)
+            pred = gru_over_nodes(GRU_model, out_)
+            if _PROF: _t = _mark(_p, 'gru', _t)
+            pred_att = torch.zeros(data[3].shape[0], args.network_verNum, 2).to(args.device)
+            if args.GAT is True:
+                for B in range(data[3].shape[0]):
+                    ADG = torch.tensor([[1, 1, 0, 0, 0],
+                                        [1, 1, 1, 0, 0],
+                                        [0, 1, 1, 1, 0],
+                                        [0, 0, 1, 1, 1],
+                                        [0, 0, 0, 1, 1]]).to(args.device)
+                    pred_att[B, :, :] = GAT_model(pred[B, :, :, :], ADG)
+                pred = pred_att
+            else:
+                pred = Attetion_M(pred, bidirectional=True)
+            pred = torch.transpose(pred, 1, 2)
         if _PROF: _t = _mark(_p, 'gat', _t)
         loss = GCN_models_CU[0].weight_loss(pred=pred, label_sourceNum=labels.long(), label_hot=labels_mul_hot.long(), prob_pred=output[:, 0, :, :])
         if _PROF: _t = _mark(_p, 'loss', _t)
@@ -385,10 +405,17 @@ def mytest(test_loader):
 
 
 def _mytest(test_loader):
-    GRU_model.eval()
-    GAT_model.eval()
+    if args.backbone == 'tf':
+        TEMPORAL.eval()
+    else:
+        GRU_model.eval()
+        GAT_model.eval()
     if MEMORY is not None:
         MEMORY.eval()
+    if LTM is not None:
+        LTM.eval()
+        print('LTM table: updates=%d  nodes_seen=%d  mean_source_freq=%.4f'
+              % (LTM.updates, int((LTM.count > 0).sum()), float(LTM.stats[:, 0].mean())))
     A_hat = build_A_hat(test_loader.dataset.adj)
     A_dev = torch.from_numpy(test_loader.dataset.adj).to(args.device).unsqueeze(0)
 
@@ -426,25 +453,29 @@ def _mytest(test_loader):
             _parts.append(MEMORY(data[3]))
         out_ = torch.concat(_parts, dim=3).float()
 
-        pred = gru_over_nodes(GRU_model, out_)
+        if LTM is not None:
+            out_ = out_ + LTM(out_)                  # 测试时只读，不更新（防泄漏）
 
-        # Attention
-        pred_att = torch.zeros(data[3].shape[0], args.network_verNum, 2).to(args.device)
-        if args.GAT is True:
-            ADG = torch.tensor([[1, 1, 0, 0, 0],
-                                [1, 1, 1, 0, 0],
-                                [0, 1, 1, 1, 0],
-                                [0, 0, 1, 1, 1],
-                                [0, 0, 0, 1, 1]]).to(args.device)
-            ## 原代码多套了一层 for V_index（4039 次），且传入的是 pred[B,:,V_index,:] 形状 (T,4)，
-            ## GAT 需要 (T, N, 4)；与 train() 一致，按样本循环即可
-            for B in range(data[3].shape[0]):
-                pred_att[B, :, :] = GAT_model(pred[B, :, :, :], ADG)
-            pred = pred_att
+        if args.backbone == 'tf':
+            pred = torch.transpose(TEMPORAL(out_), 1, 2)
         else:
-            pred = Attetion_M(pred, bidirectional=True)   # Batch, V, 2
+            pred = gru_over_nodes(GRU_model, out_)
 
-        pred = torch.transpose(pred, 1, 2)  # pred: (Batch, 2, V)   labels_mul_hot: (Batch, V)
+            # Attention
+            pred_att = torch.zeros(data[3].shape[0], args.network_verNum, 2).to(args.device)
+            if args.GAT is True:
+                ADG = torch.tensor([[1, 1, 0, 0, 0],
+                                    [1, 1, 1, 0, 0],
+                                    [0, 1, 1, 1, 0],
+                                    [0, 0, 1, 1, 1],
+                                    [0, 0, 0, 1, 1]]).to(args.device)
+                for B in range(data[3].shape[0]):
+                    pred_att[B, :, :] = GAT_model(pred[B, :, :, :], ADG)
+                pred = pred_att
+            else:
+                pred = Attetion_M(pred, bidirectional=True)
+
+            pred = torch.transpose(pred, 1, 2)  # pred: (Batch, 2, V)
         loss_ = GCN_models_CU[0].loss(pred=pred, label_sourceNum=labels.long(), label_hot=labels_mul_hot.long(), prob_pred=output[:, 0, :, :])
         time_iter = time.time() - start
         test_loss += loss_.item() * len(output)
@@ -464,7 +495,7 @@ def _mytest(test_loader):
 
 test_flag = False
 n_folds = args.folds
-datareader = DataReader(data_dir='./data/%s/' % args.dataset,
+datareader = DataReader(data_dir=os.path.join(args.data_root, args.dataset) + '/',
                         rnd_state=rnd_state,
                         folds=n_folds,
                         use_cont_node_attr=args.use_cont_node_attr) if test_flag is False else None
@@ -472,7 +503,10 @@ datareader = DataReader(data_dir='./data/%s/' % args.dataset,
 # 1. Restoring Matrix Information
 # prop_estimation(datareader)
 # network_W = torch.load('./data/modelpara.pth')['net_params']['weight'].detach().cpu().numpy()
-network_W = torch.load('./data/modelpara_trainingAvailable_abs.pth', map_location="cpu")['net_params']['weight'].to(args.device)
+_pth_new = os.path.join(args.data_root, 'modelpara_%s.pth' % _NET)
+_pth_old = os.path.join(args.data_root, 'modelpara_trainingAvailable_abs.pth')
+_pth = _pth_new if os.path.exists(_pth_new) else _pth_old   # 兼容旧数据命名
+network_W = torch.load(_pth, map_location="cpu")['net_params']['weight'].to(args.device)
 # network_W = torch.load('./data/modelpara_trainingAvailable_abs.pth')['net_params']['weight'].to(args.device)
 # network_W_batch = network_W.repeat(args.graph_num, 1, 1).detach().cpu().numpy()
 # datareader.data['features_T0'] = np.concatenate((datareader.data['features_T0'], network_W_batch), axis=2)
@@ -485,14 +519,14 @@ network_W = torch.load('./data/modelpara_trainingAvailable_abs.pth', map_locatio
 # dynamicFea(datareader)
 # staticFea_relative(datareader)
 # staticFea_abs(datareader)
-dyn_feas = np.load('./data/static_Feas_facebook.npy')
+dyn_feas = np.load(os.path.join(args.data_root, 'static_Feas_%s.npy' % _NET))
 datareader.data['features_T0'] = np.concatenate((datareader.data['features_T0'], dyn_feas[:, 0, :, :]), axis=2)
 datareader.data['features_T1'] = np.concatenate((datareader.data['features_T1'], dyn_feas[:, 1, :, :]), axis=2)
 datareader.data['features_T2'] = np.concatenate((datareader.data['features_T2'], dyn_feas[:, 2, :, :]), axis=2)
 datareader.data['features_T3'] = np.concatenate((datareader.data['features_T3'], dyn_feas[:, 3, :, :]), axis=2)
 datareader.data['features_T4'] = np.concatenate((datareader.data['features_T4'], dyn_feas[:, 4, :, :]), axis=2)
 
-feas_4567 = np.load('./data/static_Feas_facebook_4567.npy')
+feas_4567 = np.load(os.path.join(args.data_root, 'static_Feas_%s_4567.npy' % _NET))
 datareader.data['features_T0'] = np.concatenate((datareader.data['features_T0'], feas_4567[:, 0, :, :]), axis=2)
 datareader.data['features_T1'] = np.concatenate((datareader.data['features_T1'], feas_4567[:, 1, :, :]), axis=2)
 datareader.data['features_T2'] = np.concatenate((datareader.data['features_T2'], feas_4567[:, 2, :, :]), axis=2)
@@ -532,9 +566,10 @@ args.n_feat = 8 + args.extra_ch   # 特征通道数（短时记忆模块的输�
 
 # dice_M = Dice_similar(datareader.data['adj_list'][0]).to(args.device)
 # sys.exit(0)
-dice_M = torch.from_numpy(np.load('./data/Dice_facebook.npy')).to(args.device)
+dice_M = torch.from_numpy(np.load(os.path.join(args.data_root, 'Dice_%s.npy' % _NET))).to(args.device)
 
-for fold_id in range(n_folds):
+args.start_fold = int(os.environ.get('FGSSI_START_FOLD', 0))   # 断点续跑用
+for fold_id in range(args.start_fold, n_folds):
     loaders = []
     for split in ['train', 'test']:
         gdata = GraphData(fold_id=fold_id,
@@ -567,14 +602,30 @@ for fold_id in range(n_folds):
         GCN_models_CU.append(GCN_model_CU)
 
 
-    GRU_model = nn.GRU(9 + args.extra_ch + (args.mem_dim if args.use_memory else 0),
-                       hidden_size=2, num_layers=3, batch_first=True,
-                       bidirectional=args.bi_GRU).to(args.device)
+    # 编码器输出维度：GCN 1 + 传播分支 (8+extra) + 短时记忆 mem_dim
+    _n_enc = 9 + args.extra_ch + (args.mem_dim if args.use_memory else 0)
 
-    GAT_model = GAT(nfeat=4, nhid=-1, nclass=2, dropout=0, alpha=0.01, nheads=args.nhead).to(args.device)
+    if args.backbone == 'tf':
+        TEMPORAL = TemporalTransformer(in_dim=_n_enc, d_model=args.tf_dim, nhead=args.tf_head,
+                                       layers=args.tf_layer, nclass=2, dropout=args.dropout,
+                                       t_max=args.pick_T_num).to(args.device)
+        GRU_model = None
+        GAT_model = None
+    else:
+        GRU_model = nn.GRU(_n_enc, hidden_size=2, num_layers=3, batch_first=True,
+                           bidirectional=args.bi_GRU).to(args.device)
+        GAT_model = GAT(nfeat=4, nhid=-1, nclass=2, dropout=0, alpha=0.01, nheads=args.nhead).to(args.device)
+        TEMPORAL = None
 
     MEMORY = NodeShortTermMemory(in_dim=args.n_feat, d_mem=args.mem_dim).to(args.device) \
         if args.use_memory else None
+
+    # 长期记忆：每个 fold 重新建一张空表，避免折间泄漏；注入点是编码器特征（两种主干一致）
+    LTM = LongTermMemory(n_nodes=args.network_verNum, in_dim=_n_enc, d_mem=args.ltm_dim).to(args.device) \
+        if args.use_ltm else None
+    if LTM is not None:
+        LTM.shuffle = os.environ.get('FGSSI_LTM_SHUFFLE', '0') == '1'   # 消融：打乱节点↔档案
+        LTM.slots = os.environ.get('FGSSI_LTM_SLOTS', 'all')            # all | src
 
     print('\nInitialize model')
     print(GCN_models_CU[0])
@@ -583,14 +634,14 @@ for fold_id in range(n_folds):
 
 
     print('-------------------------------------------------------------------------------------------')
-    print(GRU_model)
-    train_params3 = list(filter(lambda p: p.requires_grad, GRU_model.parameters()))
-    print('N trainable parameters:', np.sum([p.numel() for p in train_params3]))
+    print(TEMPORAL if args.backbone == 'tf' else GRU_model)
+    _head = TEMPORAL if args.backbone == 'tf' else GRU_model
+    print('N trainable parameters:', np.sum([p.numel() for p in _head.parameters()]))
 
-    print('-------------------------------------------------------------------------------------------')
-    print(GAT_model)
-    train_params4 = list(filter(lambda p: p.requires_grad, GAT_model.parameters()))
-    print('N trainable parameters:', np.sum([p.numel() for p in train_params4]))
+    if args.backbone != 'tf':
+        print('-------------------------------------------------------------------------------------------')
+        print(GAT_model)
+        print('N trainable parameters:', np.sum([p.numel() for p in GAT_model.parameters()]))
 
     if MEMORY is not None:
         print('-------------------------------------------------------------------------------------------')
@@ -605,17 +656,23 @@ for fold_id in range(n_folds):
         {'params': GCN_models_CU[3].parameters(), 'lr': args.lr_GCN_CU},
         {'params': GCN_models_CU[4].parameters(), 'lr': args.lr_GCN_CU},
 
-        {'params': GRU_model.parameters(), 'lr': args.lr_GRU},
-
-        {'params': GAT_model.parameters(), 'lr': args.lr_GAT},
-    ] + ([{'params': MEMORY.parameters(), 'lr': args.lr_GAT}] if MEMORY is not None else []))
+    ] + ([{'params': GRU_model.parameters(), 'lr': args.lr_GRU}] if GRU_model is not None else []) \
+      + ([{'params': GAT_model.parameters(), 'lr': args.lr_GAT}] if GAT_model is not None else []) \
+      + ([{'params': TEMPORAL.parameters(), 'lr': args.lr_GRU}] if TEMPORAL is not None else []) \
+      + ([{'params': MEMORY.parameters(), 'lr': args.lr_GAT}] if MEMORY is not None else []) \
+      + ([{'params': LTM.parameters(), 'lr': args.lr_GAT}] if LTM is not None else []))
     for epoch in range(args.epochs):
         for i in range(len(GCN_models_CU)):
             GCN_models_CU[i].train()
         # GCN_model_Fea.train()
-        GRU_model.train()
-        GAT_model.train()
+        if TEMPORAL is not None:
+            TEMPORAL.train()
+        else:
+            GRU_model.train()
+            GAT_model.train()
         if MEMORY is not None:
             MEMORY.train()
+        if LTM is not None:
+            LTM.train()
         train(loaders[0])
     acc = mytest(loaders[1])

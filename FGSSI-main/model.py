@@ -132,6 +132,23 @@ class GraphConv(Module):
         #             S[col][row] = s_i_j
         return self.Dice_M2
 
+    def forward_batched(self, x, A):
+        """x: (B, C_in)；A: (B, N, N) 每样本一张子图邻接。返回 (B, C_out)。"""
+        W = self.weight.tile(x.shape[0], 1, 1)
+        support = torch.bmm(x, W)
+        I = torch.eye(A.shape[-1], device=A.device).unsqueeze(0)
+        At = A + I
+        d = At.sum(-1).clamp_min(1e-6).pow(-0.5)
+        L = torch.diag_embed(d) @ At @ torch.diag_embed(d)
+        out = torch.bmm(L, support)
+        if self.bias is not None:
+            out = out + self.bias
+        if self.activation is not None:
+            out = self.activation(out)
+        if self.dropout > 0.01:
+            out = F.dropout(out, self.dropout, training=self.training)
+        return out
+
     def laplacian_matrix(self, A):
         D = torch.diag(A.sum(1))
         D_hat = D ** (-0.5)
@@ -198,6 +215,172 @@ class NodeShortTermMemory(Module):
         return g * M
 
 
+class AgentConsensus(Module):
+    """智能体通信 + 马尔科夫平衡，输出 1 维。
+
+    每个节点一个智能体；两个相邻智能体互相评价"这条信息该不该传"，
+    得到转移权重 W_ij；按 b <- (1-alpha) b0 + alpha * sum_j W_ij b_j 迭代 n_rounds 轮。
+
+    平衡点：b* = (1-alpha)(I - alpha W)^{-1} b0（个性化 PageRank）。
+    注意 alpha < 1 是必须的：alpha=1 且完全收敛时所有智能体趋同，逐节点信息会消失。
+    """
+
+    def __init__(self, in_dim, d_state=8, n_rounds=3, alpha=0.5):
+        super(AgentConsensus, self).__init__()
+        self.d_state = d_state
+        self.n_rounds = n_rounds
+        self.alpha = alpha
+        self.init = nn.Sequential(nn.Linear(in_dim, d_state), nn.ReLU(),
+                                  nn.Linear(d_state, d_state))
+        self.att = nn.Sequential(nn.Linear(2 * in_dim, d_state), nn.LeakyReLU(0.2),
+                                 nn.Linear(d_state, 1))
+        self.out = nn.Linear(d_state, 1)
+
+    def forward(self, x, edge_index, n_nodes):
+        """x: (B, T, N, C)；edge_index: (2, E)；返回 (B, T, N, 1)。"""
+        B, T, N, C = x.shape
+        src, dst = edge_index[0], edge_index[1]
+        E = src.numel()
+        if E == 0:
+            return self.out(self.init(x))
+        b0 = self.init(x)                       # 每个智能体的初始信念
+        b = b0
+        src_e = src.view(1, 1, E).expand(B, T, E)
+        dst_e = dst.view(1, 1, E).expand(B, T, E)
+        for _ in range(self.n_rounds):
+            pair = torch.cat([x[:, :, src], x[:, :, dst]], dim=-1)     # (B,T,E,2C)
+            score = self.att(pair).squeeze(-1)                          # (B,T,E)
+            # 每个源节点对出边的 softmax —— 即"该不该传给谁"
+            neg = torch.full((B, T, N), -1e9, device=x.device, dtype=score.dtype)
+            mx = neg.scatter_reduce(2, src_e, score, reduce='amax', include_self=True)
+            w = torch.exp(score - mx.gather(2, src_e))
+            den = torch.zeros(B, T, N, device=x.device, dtype=score.dtype).scatter_add_(2, src_e, w)
+            w = w / (den.gather(2, src_e) + 1e-9)
+            idx = src_e.unsqueeze(-1).expand(-1, -1, -1, self.d_state)
+            msg = torch.zeros(B, T, N, self.d_state, device=x.device, dtype=b.dtype).scatter_add_(
+                2, idx, w.unsqueeze(-1) * b[:, :, dst])
+            b = (1.0 - self.alpha) * b0 + self.alpha * msg
+        return self.out(b)
+
+
+class LongTermMemory(Module):
+    """跨 episode 的节点角色表（长期记忆）。
+
+    存：stats[N, S]  每个节点的历史统计（源频率 / 平均首次感染时刻 / 末时刻感染率）
+        count[N]     参与统计的 episode 数（置信度，冷启动为 0）
+    读：stats+log(count) -> MLP -> d 维角色向量，用节点当前表示做逐节点门控后残差注入
+    写：训练时按 batch 做**累计平均**（无梯度），测试时完全不更新（防泄漏）
+
+    与短时记忆的区别：短时记忆是"这一个样本内部 5 个时刻的轨迹"，随机初始化、样本级；
+    长期记忆是"跨样本、按节点 id 索引"的统计表，随训练推进而累积。
+    """
+
+    def __init__(self, n_nodes, in_dim, d_mem=8, n_stats=3, gate_bias=-2.0):
+        super(LongTermMemory, self).__init__()
+        self.n_nodes = n_nodes
+        self.in_dim = in_dim
+        self.d_mem = d_mem
+        # 注册成 buffer：会跟着 .to(device) 走，但不参与梯度
+        self.register_buffer('stats', torch.zeros(n_nodes, n_stats))
+        self.register_buffer('count', torch.zeros(n_nodes))
+        self.proj = nn.Sequential(nn.Linear(n_stats + 1, d_mem), nn.ReLU(), nn.Linear(d_mem, d_mem))
+        self.gate = nn.Sequential(nn.Linear(in_dim + d_mem, 1), nn.Sigmoid())
+        self.out = nn.Linear(d_mem, in_dim)          # 投回节点表示维度，做残差相加
+        nn.init.constant_(self.gate[0].bias, gate_bias)
+        self.updates = 0
+
+    def summary(self):
+        """(N, d_mem) 角色向量，供读出。"""
+        stats = self.stats
+        if getattr(self, 'slots', 'all') == 'src':
+            # 消融：只用"源频率"槽（uniform 下应为常数，persistent 下才有信息）
+            stats = torch.cat([stats[:, :1], torch.zeros_like(stats[:, 1:])], dim=1)
+        conf = torch.log1p(self.count).unsqueeze(1)
+        h = self.proj(torch.cat([stats, conf], dim=1))
+        if getattr(self, 'shuffle', False):
+            # 消融：把"节点↔档案"的对应关系打乱。若指标不降，说明增益与节点级记忆无关。
+            idx = getattr(self, '_perm', None)
+            if idx is None or idx.numel() != h.shape[0]:
+                g = torch.Generator(device='cpu').manual_seed(1234)
+                self._perm = torch.randperm(h.shape[0], generator=g).to(h.device)
+                idx = self._perm
+            h = h[idx]
+        return h
+
+    def forward(self, node_repr):
+        """node_repr: (B, T, N, C) -> (B, 1, N, C)，沿 T 广播的残差。"""
+        B, T, N, C = node_repr.shape
+        h = node_repr.mean(dim=1)                                  # (B,N,C) 当前表示
+        lt = self.summary()                                        # (N,d)
+        g = self.gate(torch.cat([h, lt.unsqueeze(0).expand(B, -1, -1)], dim=-1))
+        return self.out(g * lt.unsqueeze(0)).unsqueeze(1)          # (B,1,N,C)
+
+    @torch.no_grad()
+    def update(self, snapshots, label_hot):
+        """用当前 batch 的 episode 更新角色表（累计平均）。
+
+        snapshots: (B, T, N) 0/1 快照；label_hot: (B, N) 0/1 源标签。
+        """
+        B, T, N = snapshots.shape
+        dev = self.stats.device
+        snap = snapshots.to(dev).float()
+        lab = label_hot.to(dev).float()
+
+        t_first = torch.full((B, N), float(T), device=dev)
+        for t in range(T - 1, -1, -1):
+            mask = snap[:, t] > 0
+            t_first[mask] = float(t)
+
+        batch_stats = torch.stack([
+            lab.mean(dim=0),                    # 槽0：成为源的经验频率
+            t_first.mean(dim=0) / T,            # 槽1：平均首次感染时刻（归一化）
+            snap[:, T - 1].mean(dim=0),         # 槽2：末时刻的感染率
+        ], dim=1)                               # (N,3)
+
+        c = self.count.unsqueeze(1)
+        self.stats.copy_((self.stats * c + batch_stats) / (c + 1.0))   # 累计平均
+        self.count.add_(1.0)
+        self.updates += 1
+
+    def reset(self):
+        self.stats.zero_()
+        self.count.zero_()
+        self.updates = 0
+
+
+class TemporalTransformer(nn.Module):
+    """把 GRU + GAT 换成"逐节点时序 Transformer"。
+
+    (B,T,N,C) -> 线性投影到 d_model + 可学习时间位置编码
+              -> TransformerEncoder（在 T 维做自注意力）
+              -> 对 T 做 mean-pool -> 线性分类头 -> (B,N,2)
+
+    与原 GAT 的关键差别：GAT 的 forward 里 `out_[:, 0, :]` 只取了 t=0 一个槽位，
+    这里对 5 个时刻做池化，理论上能吃到完整的时序信息。
+    """
+
+    def __init__(self, in_dim, d_model=32, nhead=4, layers=2, nclass=2, dropout=0.1, t_max=5):
+        super(TemporalTransformer, self).__init__()
+        self.proj = nn.Linear(in_dim, d_model)
+        self.pos = nn.Parameter(torch.zeros(1, t_max, 1, d_model))
+        nn.init.normal_(self.pos, std=0.02)
+        layer = nn.TransformerEncoderLayer(d_model, nhead, dim_feedforward=2 * d_model,
+                                           dropout=dropout, batch_first=True, norm_first=True)
+        self.enc = nn.TransformerEncoder(layer, layers)
+        self.norm = nn.LayerNorm(d_model)
+        self.cls = nn.Linear(d_model, nclass)
+
+    def forward(self, x):                      # x: (B, T, N, C)
+        B, T, N, C = x.shape
+        h = self.proj(x) + self.pos[:, :T]     # (B,T,N,d)
+        h = h.permute(0, 2, 1, 3).reshape(B * N, T, -1)   # 每个节点一条长度 T 的序列
+        h = self.enc(h)
+        h = self.norm(h.mean(dim=1))           # 时序池化
+        logits = self.cls(h)
+        # 原 GAT 输出的是 softmax 概率，weight_loss 直接对它取 log；这里必须对齐，否则 log(负数)
+        return torch.nn.functional.softmax(logits, dim=-1).reshape(B, N, -1)   # (B,N,2)
+
+
 class GCN(nn.Module):
 
     def __init__(self,
@@ -236,24 +419,24 @@ class GCN(nn.Module):
             fc.append(nn.Linear(n_last, out_features))
             self.fc = nn.Sequential(*fc)
 
-    def forward(self, data, T_index):
+    def forward(self, data, T_index, adj=None):
         if self.FC is True:
             data_features = data[3][:, :, :, range(0, 2)]  # Batch * T * N * Feas
             deta_features_onestamp = data_features[:, T_index, :, :]  # Batch * N * Feas
         else:
             deta_features_onestamp = torch.eye(args.network_verNum, args.network_verNum).tile(data[3].shape[0], 1, 1).to(args.device)  # Batch * N * N
 
-        data_adj = data[0]
-        if len(data[0].shape) == 3:
-            data_adj = data_adj[0]  # N * N
-
-
-        x = self.gconv((deta_features_onestamp, data_adj))
-        if self.FC is True:
-            x = self.fc(x[0])
-            return x
+        if adj is not None and adj.dim() == 3:
+            # 子图模式：每样本一张 (N,N) 子图邻接
+            x = self.gconv[0].forward_batched(deta_features_onestamp, adj)
         else:
-            return x[0]
+            data_adj = data[0] if adj is None else adj
+            if len(data_adj.shape) == 3 and adj is None:
+                data_adj = data_adj[0]  # N * N
+            x = self.gconv((deta_features_onestamp, data_adj))[0]
+        if self.FC is True:
+            return self.fc(x)
+        return x
 
     # @staticmethod
     def loss(self, pred, label_sourceNum, label_hot=None, prob_pred=None, γ=None, GCN_models=None, RU_model=None):
@@ -388,7 +571,9 @@ class GAT(nn.Module):
             return F.log_softmax(x, dim=1)
         else:
 
-            out_ = torch.zeros(args.network_verNum, args.pick_T_num, self.nclass).to(args.device)
+            # 节点数按输入决定（子图模式下每个批的子图大小不同）
+            n_nodes = x.shape[1]
+            out_ = torch.zeros(n_nodes, args.pick_T_num, self.nclass).to(x.device)
             for att in self.attentions:
                 out_ = out_ + F.elu(att(x, adj))
             out_ = out_/len(self.attentions)

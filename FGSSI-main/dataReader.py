@@ -23,29 +23,44 @@ class DataReader():
             row: np.array([col for col in range((row - 1) * args.network_verNum, row * args.network_verNum)])
             for row in range(1, args.graph_num + 1)}
 
-        data['adj_list'] = np.array(self.read_graph_adj_regular(list(filter(lambda f: f.find('_A') >= 0, files))[0],
-                                                           nodes, graphs))
+        data['adj_csr'] = self.read_graph_adj_regular(
+            list(filter(lambda f: f.find('_A') >= 0, files))[0], nodes, graphs)
+        # 稠密邻接只在中小图上构建（G5/G6 用子图 + 稀疏）
+        if args.network_verNum <= 6000:
+            data['adj_list'] = np.array([data['adj_csr'].toarray()])
+        else:
+            data['adj_list'] = np.array([np.zeros((1, 1))])   # 占位，子图模式下不使用
 
         data['targets'] = np.array(
             self.read_source_index(
                 list(filter(lambda f: f.find('graph_labels') >= 0 or f.find('graph_attributes') >= 0, files))[0] ))
 
-        data['snapshots'] = np.array(
-            self.read_snapshots(
-                list(filter(lambda f: f.find('snapshots') >= 0, files))[0] ))
+        # 大图用 npy 快照（txt 在 G6 上有 10 亿 token，解析不可行）
+        _snap_npy = [f for f in files if f.endswith('_snapshots.npy')]
+        if _snap_npy:
+            data['snapshots'] = np.load(pjoin(self.data_dir, _snap_npy[0]))
+            print('[dataReader] 载入 npy 快照 %s %s' % (_snap_npy[0], data['snapshots'].shape))
+        else:
+            data['snapshots'] = np.array(
+                self.read_snapshots(
+                    list(filter(lambda f: f.find('snapshots') >= 0, files))[0] ))
 
 
-        for T in range(args.pick_T_num):
+        data['lazy_features'] = bool(_snap_npy)   # 大图不预建 one-hot，训练时按需生成
+        for T in range(args.pick_T_num if not _snap_npy else 0):
             feature_name = 'features_T' + str(T)
-            data[feature_name] = np.array(
-                    self.read_features_from_sanpshot(
-                    list(filter(lambda f: f.find('snapshots') >= 0, files))[0],
-                    T
+            if False:
+                _s = data['snapshots'][:, T, :].astype(np.float32)      # (N,V)
+                data[feature_name] = np.stack([1.0 - _s, _s], axis=-1)  # (N,V,2)
+            else:
+                data[feature_name] = np.array(
+                        self.read_features_from_sanpshot(
+                        list(filter(lambda f: f.find('snapshots') >= 0, files))[0],
+                        T
+                    )
                 )
-            )
 
-        assert args.graph_num == data['targets'].shape[0] \
-               == data['snapshots'].shape[0] == data['features_T0'].shape[0], 'invalid data'
+        assert args.graph_num == data['targets'].shape[0] == data['snapshots'].shape[0], 'invalid data'
         assert data['adj_list'].shape[0] == 1, 'invalid data'
 
         # Create train/test sets first
@@ -81,20 +96,22 @@ class DataReader():
 
 
     def read_graph_adj_regular(self, fpath, nodes, graphs):
+        """返回 scipy CSR 邻接（稀疏），不再构建 V×V 稠密矩阵。"""
         edges = self.parse_txt_file(fpath, line_parse_fn=lambda s: s.split(' '))
         n = len(graphs[1])
-        adj = np.zeros((n, n))
+        rows, cols = [], []
         for edge in edges:
+            if len(edge) < 2:
+                continue
             node1 = int(edge[0].strip())   # -1 because of zero-indexing in our code
             node2 = int(edge[1].strip())
-            adj[node1, node2] = 1
-            adj[node2, node1] = 1
-
-        adj_list = []
-        # for i in range(len(graphs)):
-        #     adj_list.append(np.array(adj, copy=True))
-        adj_list.append(np.array(adj, copy=True))
-        return adj_list
+            rows.append(node1); cols.append(node2)
+            rows.append(node2); cols.append(node1)
+        import scipy.sparse as sp
+        A = sp.csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=(n, n))
+        A.sum_duplicates()
+        A.data[:] = 1.0
+        return A
 
     def read_snapshots(self, fpath):
         with open(pjoin(self.data_dir, fpath), 'r') as f:

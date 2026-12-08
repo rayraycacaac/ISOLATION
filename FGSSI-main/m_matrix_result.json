@@ -1,0 +1,50 @@
+﻿[
+    {
+        "net":  "Karate",
+        "method":  "subgraph",
+        "folds":  "",
+        "mean":  0
+    },
+    {
+        "net":  "Jazz",
+        "method":  "subgraph",
+        "folds":  "",
+        "mean":  0
+    },
+    {
+        "net":  "Facebook",
+        "method":  "subgraph",
+        "folds":  "",
+        "mean":  0
+    },
+    {
+        "net":  "Twitch_es",
+        "method":  "subgraph",
+        "folds":  "",
+        "mean":  0
+    },
+    {
+        "net":  "Karate",
+        "method":  "dense",
+        "folds":  "",
+        "mean":  0
+    },
+    {
+        "net":  "Jazz",
+        "method":  "dense",
+        "folds":  "",
+        "mean":  0
+    },
+    {
+        "net":  "Facebook",
+        "method":  "dense",
+        "folds":  "",
+        "mean":  0
+    },
+    {
+        "net":  "Twitch_es",
+        "method":  "dense",
+        "folds":  "",
+        "mean":  0
+    }
+]

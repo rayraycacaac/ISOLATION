@@ -1,5 +1,7 @@
 # ---- data: ~1.5 GB, never commit ----
 data/
+data_design/
+port/data/
 *.npy
 *.pth
 *.pkl
@@ -10,7 +12,8 @@ data/
 agent_cache/
 ch_*.npy
 sweep_*.json
-agent_memory.json
+strategy_compare.json
+agent_memory*.json
 
 # ---- large sample corpora ----
 Facebook*/
@@ -19,6 +22,7 @@ facebook_combined.txt*
 
 # ---- run logs ----
 *.log
+runs_full/
 
 # ---- IDE (contains deployment credentials) ----
 .idea/
@@ -39,3 +43,10 @@ env/
 # ---- os junk ----
 .DS_Store
 Thumbs.db
+
+# ---- upstream original code kept as a separate repo ----
+baseline/
+
+# 线性探针实验（不纳入本文档范围）
+linprobe/
+docs/linear_probe_finding.md
